@@ -23,15 +23,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from wardpred.cache import load_or_build_dataset
 from wardpred.config import DEFAULT_CONFIG
+from wardpred.evaluation import GRID, compute_ranking_metrics
 from wardpred.features import xy_to_cell
-from wardpred.model import (GRID, _cell_centers, _expected_calibration_error,
-                            fit_spatial_priors, is_spatial_model,
+from wardpred.model import (GAME_PHASES, fit_spatial_priors, is_spatial_model,
                             load_model, predict_proba_matrix,
                             train_ward_classifier)
-
-
-def _cell_rc(cell: np.ndarray):
-    return cell // GRID, cell % GRID
 
 
 def main() -> int:
@@ -82,30 +78,15 @@ def main() -> int:
 
     proba, classes = predict_proba_matrix(model, val, meta=local_meta, cfg=cfg)
     yt = val["cell"].to_numpy(np.int64)
+    summary = compute_ranking_metrics(proba, classes, yt, val_rows=val, cfg=cfg)
 
     order = np.argsort(-proba, axis=1)
     pred = classes[order[:, 0]]
     top3 = classes[order[:, :min(3, proba.shape[1])]]
-    top5 = classes[order[:, :min(5, proba.shape[1])]]
-
     hit1 = pred == yt
     hit3 = (top3 == yt[:, None]).any(axis=1)
-    hit5 = (top5 == yt[:, None]).any(axis=1)
-    pr, pc = _cell_rc(pred)
-    tr, tc = _cell_rc(yt)
-    cheb = np.maximum(np.abs(pr - tr), np.abs(pc - tc))
+    cheb = np.maximum(np.abs(pred // GRID - yt // GRID), np.abs(pred % GRID - yt % GRID))
     near = cheb <= 1
-
-    class_to_pos = {int(c): i for i, c in enumerate(classes)}
-    pos_idx = np.array([class_to_pos[int(c)] for c in yt])
-    nll = float(-np.log(np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)).mean())
-    onehot = np.zeros_like(proba)
-    onehot[np.arange(len(yt)), pos_idx] = 1.0
-    brier = float(np.sum((proba - onehot) ** 2, axis=1).mean())
-    ece = _expected_calibration_error(proba, pos_idx)
-    ranks = np.where(order == pos_idx[:, None])[1] + 1
-    mrr = float((1.0 / ranks).mean())
-    ndcg5 = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
 
     lx = val["last_x"].to_numpy(np.float64)
     ly = val["last_y"].to_numpy(np.float64)
@@ -113,17 +94,15 @@ def main() -> int:
     lp_top1 = float((xy_to_cell(lx[known], ly[known], cfg) == yt[known]).mean()) if known.any() else float("nan")
 
     print(f"\n=== Ошибки модели (n={len(val)}, type={meta.get('model_type', 'multiclass')}) ===")
-    print(f"Top-1: {hit1.mean():.3f} | Top-3: {hit3.mean():.3f} | Top-5: {hit5.mean():.3f} | "
-          f"Near(<=1): {near.mean():.3f} | MRR: {mrr:.3f} | NDCG@5: {ndcg5:.3f}")
-    print(f"NLL: {nll:.3f} | Brier: {brier:.3f} | ECE: {ece:.4f} | last_pos: {lp_top1:.3f}")
+    print(f"Top-1: {summary['top1']:.3f} | Top-3: {summary['top3']:.3f} | Top-5: {summary['top5']:.3f} | "
+          f"Near(<=1): {summary['near']:.3f} | MRR: {summary['mrr']:.3f} | NDCG@5: {summary['ndcg5']:.3f}")
+    print(f"NLL: {summary['nll']:.3f} | Brier: {summary['brier']:.3f} | "
+          f"ECE: {summary['ece']:.4f} | last_pos: {lp_top1:.3f}")
     if (~hit1).any():
-        dist_info = ""
-        if "ward_x" in val.columns and "ward_y" in val.columns:
-            _, _, cx, cy = _cell_centers(cfg)
-            mean_u = float(np.hypot(cx[pred] - val["ward_x"].to_numpy(np.float64),
-                                    cy[pred] - val["ward_y"].to_numpy(np.float64)).mean())
-            dist_info = f" ({mean_u:.0f} u в среднем)"
-        print(f"Среднее Chebyshev-расстояние ошибки: {cheb[~hit1].mean():.2f} клеток{dist_info}")
+        dist_info = (f" ({summary['mean_dist_units']:.0f} u в среднем)"
+                     if "mean_dist_units" in summary else "")
+        print(f"Среднее Chebyshev-расстояние: по всем {summary['mean_cheb_err']:.2f}, "
+              f"по промахам {summary['mean_cheb_err_miss']:.2f} кл.{dist_info}")
 
     print("\nПо времени невидимости вардера:")
     bins = [0, 5, 15, 30, 60, 120, 601]
@@ -137,7 +116,7 @@ def main() -> int:
 
     print("\nПо фазам игры:")
     gt = val["game_time"].to_numpy()
-    for name, lo, hi in (("early", -1e9, 600), ("mid", 600, 1500), ("late", 1500, 1e9)):
+    for name, lo, hi in GAME_PHASES:
         mask = (gt >= lo) & (gt < hi)
         if mask.any():
             mk = mask & known

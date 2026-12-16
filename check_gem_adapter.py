@@ -18,7 +18,9 @@ def _default_replay() -> str:
     for candidate in ("replays/9097129353.json.gz", "replays/9097129353.json"):
         if Path(candidate).exists():
             return candidate
-    raise SystemExit("Не найден тестовый реплей replays/9097129353.json[.gz]; передайте путь аргументом")
+    for p in sorted(Path("replays/741f").glob("*.json.gz")):
+        return str(p)
+    raise SystemExit("Не найден тестовый реплей в replays/; передайте путь аргументом")
 
 
 def main() -> int:

@@ -14,6 +14,9 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wardpred.config import DEFAULT_CONFIG
+from wardpred.evaluation import (cell_center, cell_centers,
+                                 compute_ranking_metrics,
+                                 expected_calibration_error)
 from wardpred.features import xy_to_cell
 from wardpred.model import (SPATIAL_PARAMS, SpatialWardEnsemble, TopKAccuracy,
                             build_class_weights, evaluate_3way_split,
@@ -290,6 +293,48 @@ def test_3way_split():
     assert 0.0 <= m["top1"] <= 1.0 and 0.0 <= m["ndcg5"] <= 1.0
 
 
+def test_evaluation_module_and_perspective():
+    """Проверка wardpred.evaluation и выбора перспективы predict._load_perspective."""
+    from types import SimpleNamespace
+    import predict as predict_cli
+
+    rows, cols, cx, cy = cell_centers(DEFAULT_CONFIG)
+    assert rows.shape == (64,) and cols.shape == (64,)
+    assert cx.shape == (64,) and cy.shape == (64,)
+    x0, y0 = cell_center(0, DEFAULT_CONFIG)
+    assert abs(x0 - float(cx[0])) < 1e-3 and abs(y0 - float(cy[0])) < 1e-3
+
+    proba = np.full((2, 4), 0.1)
+    proba[0, 1] = 0.7
+    proba[1, 3] = 0.7
+    classes = np.array([10, 20, 30, 40])
+    yt = np.array([20, 10])
+    m = compute_ranking_metrics(proba, classes, yt, cfg=DEFAULT_CONFIG)
+    assert abs(m["top1"] - 0.5) < 1e-9
+    assert abs(m["mrr"] - (1.0 + 0.5) / 2.0) < 1e-9
+    assert abs(expected_calibration_error(proba, np.array([1, 0])) - 0.2) < 1e-9
+
+    # Перспектива 0 (Radiant наблюдатель: слоты 0..4 visible=1, враг 5..9 visible=0)
+    # Перспектива 1 (Dire наблюдатель: слоты 5..9 visible=1, враг 0..4 visible=0, но obs пуст!)
+    iv_rad = pd.DataFrame({"slot": [0, 1, 5, 6], "visible": [1, 1, 0, 1]})
+    iv_dire = pd.DataFrame({"slot": [0, 1, 5, 6], "visible": [0, 1, 1, 1]})
+    m_rad = SimpleNamespace(match_id="p_rad", intervals=iv_rad, obs=pd.DataFrame({"slot": [6]}))
+    m_dire = SimpleNamespace(match_id="p_dire", intervals=iv_dire, obs=pd.DataFrame(columns=["slot"]))
+
+    orig = predict_cli.Path
+    # Протестируем логику выбора при пустом obs через подмену load_match_gem
+    import wardpred.gem_loader as gl
+    saved_fn = gl.load_match_gem
+    gl.load_match_gem = lambda p, cfg=None: [m_rad, m_dire]
+    try:
+        picked_for_dire_target = predict_cli._load_perspective(orig("fake.json.gz"), target_slot=9, cfg=DEFAULT_CONFIG)
+        picked_for_rad_target = predict_cli._load_perspective(orig("fake.json.gz"), target_slot=1, cfg=DEFAULT_CONFIG)
+        assert picked_for_dire_target.match_id == "p_rad"
+        assert picked_for_rad_target.match_id == "p_dire"
+    finally:
+        gl.load_match_gem = saved_fn
+
+
 if __name__ == "__main__":
     test_class_weights()
     test_proba_heatmap()
@@ -300,4 +345,5 @@ if __name__ == "__main__":
     test_spatial_ensemble_save_load()
     test_multiclass_mode()
     test_3way_split()
+    test_evaluation_module_and_perspective()
     print("MODEL SMOKE OK")

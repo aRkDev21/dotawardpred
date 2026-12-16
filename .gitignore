@@ -21,3 +21,4 @@ ward_model*_meta.json
 
 # Кэши собранных признаков (experiments.py)
 data/
+buildings_dump*.json

@@ -16,22 +16,15 @@ from pathlib import Path
 import numpy as np
 
 from wardpred.config import DEFAULT_CONFIG, WardConfig
+from wardpred.evaluation import GRID, cell_center
 from wardpred.features import build_snapshots
 from wardpred.loader import load_match
-from wardpred.model import GRID, load_model, predict_heatmap
+from wardpred.model import load_model, predict_heatmap
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 _SHADES = " .:-=+*#%@"
-
-
-def _cell_center(cell: int, cfg: WardConfig = DEFAULT_CONFIG) -> tuple[float, float]:
-    """Центр клетки 0..63 в мировых координатах (x, y)."""
-    row, col = divmod(int(cell), cfg.n_cells)
-    w = (cfg.map_max_x - cfg.map_min_x) / cfg.n_cells
-    h = (cfg.map_max_y - cfg.map_min_y) / cfg.n_cells
-    return cfg.map_min_x + (col + 0.5) * w, cfg.map_min_y + (row + 0.5) * h
 
 
 def _load_perspective(path: Path, target_slot: int, cfg: WardConfig):
@@ -41,10 +34,18 @@ def _load_perspective(path: Path, target_slot: int, cfg: WardConfig):
         perspectives = load_match_gem(path, cfg)
         if not perspectives:
             raise SystemExit(f"Не удалось загрузить перспективы из {path}")
-        # слоты 0..4 — Radiant (team 0), значит наблюдает Dire (перспектива 1); и наоборот
-        # в gem_loader: observing=2 (Radiant) идёт первым (target=Dire, слоты 5..9),
-        # observing=3 (Dire) идёт вторым (target=Radiant, слоты 0..4).
-        # Но если одна перспектива пустая по obs — проверяем по obs.slot или по видимости.
+        # Если целевой слот 0..4 (Radiant) — наблюдатель Dire (свои слоты 5..9 видимы ~100%);
+        # если целевой слот 5..9 (Dire) — наблюдатель Radiant (свои слоты 0..4 видимы ~100%).
+        want_observer_radiant = target_slot >= 5
+        for m in perspectives:
+            iv = m.intervals
+            if "visible" in iv.columns and not iv.empty:
+                own_mask = (iv["slot"] < 5) if want_observer_radiant else (iv["slot"] >= 5)
+                enemy_mask = ~own_mask
+                own_vis = float(iv.loc[own_mask, "visible"].mean()) if own_mask.any() else 0.0
+                enemy_vis = float(iv.loc[enemy_mask, "visible"].mean()) if enemy_mask.any() else 1.0
+                if own_vis > 0.95 and own_vis > enemy_vis:
+                    return m
         for m in perspectives:
             if not m.obs.empty and ((m.obs["slot"] < 5).all() == (target_slot < 5)):
                 return m
@@ -106,7 +107,7 @@ def main() -> int:
     top_list = []
     for rank, cell in enumerate(top_cells, 1):
         row, col = divmod(int(cell), GRID)
-        cx, cy = _cell_center(int(cell), DEFAULT_CONFIG)
+        cx, cy = cell_center(int(cell), DEFAULT_CONFIG)
         prob = float(flat[cell])
         top_list.append({
             "rank": rank, "cell": int(cell), "row": row, "col": col,

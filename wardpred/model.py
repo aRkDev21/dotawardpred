@@ -23,10 +23,12 @@ from scipy.ndimage import gaussian_filter
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 
 from .config import DEFAULT_CONFIG, WardConfig
+from .evaluation import (GRID, N_CELLS,
+                         cell_centers as _cell_centers,
+                         compute_ranking_metrics,
+                         expected_calibration_error as _expected_calibration_error,
+                         softmax_rows as _softmax_rows)
 from .features import FEATURE_COLS
-
-GRID = 8
-N_CELLS = GRID * GRID
 
 # Границы фаз игры (секунды) для разбивки метрик качества
 GAME_PHASES: Tuple[Tuple[str, float, float], ...] = (
@@ -151,16 +153,6 @@ def build_class_weights(y: np.ndarray, n_cells: int = N_CELLS,
 
 
 # --- Spatial Candidate-Scoring (QuerySoftMax по 64 клеткам) ----------------------
-def _cell_centers(cfg: WardConfig = DEFAULT_CONFIG):
-    rows = np.arange(N_CELLS) // GRID
-    cols = np.arange(N_CELLS) % GRID
-    w = (cfg.map_max_x - cfg.map_min_x) / GRID
-    h = (cfg.map_max_y - cfg.map_min_y) / GRID
-    cx = cfg.map_min_x + (cols + 0.5) * w
-    cy = cfg.map_min_y + (rows + 0.5) * h
-    return rows.astype(np.int16), cols.astype(np.int16), cx.astype(np.float32), cy.astype(np.float32)
-
-
 def fit_spatial_priors(train_df: pd.DataFrame, target_col: str = "cell",
                        alpha: float = 12.0, trans_alpha: float = 20.0) -> dict:
     """Сглаженные априорные вероятности клеток строго по train-части (без утечек)."""
@@ -479,12 +471,6 @@ def build_candidate_table(df: pd.DataFrame, prior_mats,
     return pd.DataFrame(data)
 
 
-def _softmax_rows(scores_2d: np.ndarray) -> np.ndarray:
-    s = scores_2d - scores_2d.max(axis=1, keepdims=True)
-    e = np.exp(s)
-    return e / e.sum(axis=1, keepdims=True)
-
-
 def _top_feature_importances(model, feature_names: List[str],
                              top_n: int = 15) -> List[dict]:
     """Топ-N признаков по важности PredictionValuesChange (в сумме ~100%)."""
@@ -501,23 +487,6 @@ def _top_feature_importances(model, feature_names: List[str],
         {"feature": str(feature_names[i]), "importance": round(float(imps[i]), 3)}
         for i in order
     ]
-
-
-def _expected_calibration_error(proba: np.ndarray, pos_idx: np.ndarray,
-                                n_bins: int = 10) -> float:
-    """Expected Calibration Error (ECE) по максимальной предсказанной вероятности."""
-    if len(proba) == 0:
-        return 0.0
-    conf = proba.max(axis=1)
-    pred = proba.argmax(axis=1)
-    acc = (pred == pos_idx).astype(np.float64)
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    for i, (lo, hi) in enumerate(zip(bins[:-1], bins[1:])):
-        mask = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
-        if mask.any():
-            ece += float(mask.mean()) * abs(float(acc[mask].mean()) - float(conf[mask].mean()))
-    return float(ece)
 
 
 def _extract_eval_curves(model, step: int = 25) -> List[dict]:
@@ -779,29 +748,10 @@ def _compute_full_metrics(proba: np.ndarray, classes: np.ndarray,
     metrics: Dict[str, object] = _subset_metrics(
         top_labels, yt, freq_order, ks, k_max, lx, ly, cfg)
 
-    # NLL, Brier, ECE, MRR и NDCG@K по полному ранжированию
-    class_to_pos = {int(c): i for i, c in enumerate(classes)}
-    pos_idx = np.array([class_to_pos[int(c)] for c in yt])
-    p_true = np.clip(proba[np.arange(len(yt)), pos_idx], 1e-9, 1.0)
-    metrics["nll"] = float(-np.log(p_true).mean())
-    onehot = np.zeros_like(proba)
-    onehot[np.arange(len(yt)), pos_idx] = 1.0
-    metrics["brier"] = float(np.sum((proba - onehot) ** 2, axis=1).mean())
-    metrics["ece"] = _expected_calibration_error(proba, pos_idx)
-
-    ranks = np.where(order == pos_idx[:, None])[1] + 1
-    metrics["mrr"] = float((1.0 / ranks).mean())
-    metrics["ndcg3"] = float(np.where(ranks <= 3, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
-    metrics["ndcg5"] = float(np.where(ranks <= 5, 1.0 / np.log2(ranks + 1.0), 0.0).mean())
-
-    pred1 = ranked_labels[:, 0]
-    cheb = np.maximum(np.abs(pred1 // GRID - yt // GRID), np.abs(pred1 % GRID - yt % GRID))
-    metrics["mean_cheb_err"] = float(cheb.mean())
-    if "ward_x" in val_rows.columns and "ward_y" in val_rows.columns:
-        _, _, cx, cy = _cell_centers(cfg)
-        wx = val_rows["ward_x"].to_numpy(np.float64)
-        wy = val_rows["ward_y"].to_numpy(np.float64)
-        metrics["mean_dist_units"] = float(np.hypot(cx[pred1] - wx, cy[pred1] - wy).mean())
+    ranking = compute_ranking_metrics(proba, classes, yt, val_rows=val_rows, cfg=cfg)
+    for k in ("nll", "brier", "ece", "mrr", "ndcg3", "ndcg5", "mean_cheb_err", "mean_dist_units"):
+        if k in ranking:
+            metrics[k] = ranking[k]
 
     if "game_time" in val_rows.columns:
         gt = val_rows["game_time"].to_numpy(np.float64)

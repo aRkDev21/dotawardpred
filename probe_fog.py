@@ -31,7 +31,9 @@ def _default_replay() -> Path:
         p = Path(candidate)
         if p.exists():
             return p
-    raise SystemExit("Не найден тестовый реплей replays/9097129353.*; передайте путь аргументом")
+    for p in sorted(Path("replays/741f").glob("*.json.gz")):
+        return p
+    raise SystemExit("Не найден тестовый реплей в replays/; передайте путь аргументом")
 
 
 def _load_gem_match(path: Path):

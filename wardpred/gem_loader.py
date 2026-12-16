@@ -88,7 +88,6 @@ def match_to_events(match, match_id: str,
         return float(t)
 
     name_to_slot: Dict[str, int] = {p.hero_name: p.player_id for p in match.players}
-    players = {p.player_id: p for p in match.players}
 
     # --- интервальные срезы: позиции + экономика на сетке ticks игрока ---------
     # visible зависит от перспективы, поэтому срезы собираем внутри цикла по командам
